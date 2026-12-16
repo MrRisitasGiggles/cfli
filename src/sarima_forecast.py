@@ -1,209 +1,294 @@
-""" Function to forecast floating values in a dataframe that is
-datetime indexed."""
-import math
-import datetime
-import logging
+"""Macro scenario pipeline: import FRED csv files, transform, SARIMA-forecast, plot.
 
+For each series:
+
+    raw monthly series
+      -> linear interpolation of interior gaps
+      -> log1p, if the series is strictly positive
+      -> min-max scaling to [0, scale]
+      -> Yeo-Johnson transform (lambda by maximum likelihood)
+      -> z-score
+      -> SARIMA (pmdarima.auto_arima, monthly seasonality)
+
+    The forecast mean and interval bounds are mapped back through the inverse
+    of each step. Every step is increasing, so the interval bounds stay
+    quantiles of the original-scale variable.
+"""
+from __future__ import annotations
+
+import logging
+import math
+import os
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 import pmdarima as pm
-import matplotlib.pyplot as plt
 
 from src import yjtrf
 
-def get_scenarios(df: pd.DataFrame, macrovars: list[str],
-                    img_dir: str) -> None:
-    """ No docstring?! """
+logger = logging.getLogger(__name__)
 
-    _vandag: datetime.datetime = datetime.datetime.today()
-    _log: str = f"Scenario Generation - "\
-        + f"{_vandag.date().isoformat()} " + f"{_vandag.hour:01d}h"\
-            + f"{_vandag.minute:01d}m" + f"{_vandag.second:01d}s"
-    logger: logging.Logger = logging.getLogger("scenario_generation")
-    logging.basicConfig(filename=f"./{_log.strip()}.log",
-                        level=logging.INFO, encoding="utf-8")
-
-    _1: pd.DataFrame = df.copy()
-    for macrovar in macrovars:
-        _1[macrovar] =\
-            _1[macrovar].interpolate(method="linear",
-                                     limit_area="inside")
-    if logger is not None:
-        logger.info(f"\n_1:\n{_1.describe()}\n")
-
-    for macrovar in macrovars:
-        plt.title(label=f"Histogram of {macrovar}")
-        plt.hist(_1[macrovar].to_numpy(),
-                    bins=1+int(2.33*math.log(_1.shape[0],10)),
-                        density=True)
-        plt.savefig(f"{img_dir}/{macrovar} - Actual.png")
-        plt.close()
-        plt.title(label=f"Lineplot of {macrovar}")
-        plt.plot(_1.index, _1[macrovar], label=f"{macrovar}")
-        plt.xlabel(xlabel="Date")
-        plt.ylabel(ylabel=f"{macrovar}")
-        plt.savefig(f"{img_dir}/{macrovar} - Timeseries.png")
-        plt.close()
-
-    _stats: dict = {}
-    for macrovar in macrovars:
-        _stats[macrovar] = {}
-        if _1[macrovar].min(skipna=True, numeric_only=True) > 0.0:
-            _stats[macrovar]["log"] = True
-            _min: float = _1[macrovar].apply(lambda x: math.log(1.0+x)\
-                if not pd.isna(x) else math.nan)\
-                    .min(skipna=True, numeric_only=True)
-            _max: float = _1[macrovar].apply(lambda x: math.log(1.0+x)\
-                if not pd.isna(x) else math.nan)\
-                    .max(skipna=True, numeric_only=True)
-        else:
-            _stats[macrovar]["log"] = False
-            _min: float = _1[macrovar]\
-                .min(skipna=True, numeric_only=True)
-            _max: float = _1[macrovar]\
-                .max(skipna=True, numeric_only=True)
-        _stats[macrovar]["min"] = _min
-        _stats[macrovar]["max"] = _max
-
-    _2: pd.DataFrame = _1.copy()
-    for macrovar in macrovars:
-        _min: float = _stats[macrovar]["min"]
-        _max: float = _stats[macrovar]["max"]
-        if _stats[macrovar]["log"]:
-            _2[macrovar] = _2[macrovar].apply(lambda x:\
-                0.1*(math.log(1.0+x)-_min)/(_max-_min)\
-                    if not pd.isna(x) else math.nan)
-        else:
-            _2[macrovar] = _2[macrovar].apply(lambda x:\
-                0.1*(x-_min)/(_max-_min)\
-                    if not pd.isna(x) else math.nan)
-        _lambda: float = yjtrf.soek(s=_2[macrovar].dropna())
-        _stats[macrovar]["lambda"] = _lambda
-
-    if logger is not None:
-        logger.info(f"\n_stats:\n{_stats}\n")
-        logger.info(f"\n_2:\n{_2}\n")
-
-    _3: pd.DataFrame = _2.copy()
-    for macrovar in macrovars:
-        _: float = _stats[macrovar]["lambda"]
-        _3[macrovar] = _3[macrovar].apply(lambda x: yjtrf.trf(x, _)
-                            if not pd.isna(x) else math.nan)
-        _3[macrovar] = _3[macrovar].interpolate(method="linear",
-                                                    limit_area="inside")
-        plt.title(label=f"Histogram of transformed {macrovar}")
-        plt.hist(_3[macrovar].dropna().to_numpy(),
-                    bins=1+int(2.33*math.log(_1.shape[0],10)),
-                        density=True)
-        plt.savefig(f"{img_dir}/{macrovar} - Transformed.png")
-        plt.close()
-
-    _4: pd.DataFrame = _3.copy()
-    for macrovar in macrovars:
-        _mu: float = _3[macrovar].mean(skipna=True, numeric_only=True)
-        _sd: float = _3[macrovar].std(skipna=True, numeric_only=True)
-        _stats[macrovar]["mean"] = _mu
-        _stats[macrovar]["std"] = _sd
-        _4[macrovar] = _4[macrovar].apply(lambda x:\
-            (x-_mu)/_sd if not pd.isna(x) else math.nan)
-    if logger is not None:
-        logger.info(f"\n_4:\n{_4}\n")
+# Significance levels for the forecast intervals. alpha=0.01 gives a 99% interval.
+DEFAULT_ALPHAS: tuple[float, ...] = (0.01, 0.05, 0.10, 0.20, 0.25, 0.45)
+SEASONAL_PERIOD: int = 12
 
 
-    for macrovar in macrovars:
-        _: pd.DataFrame = quick_arima(s=_4[macrovar])
-        plt.title(label=f"Forecasts of {macrovar}")
-        plt.xlabel(xlabel="Date")
-        plt.ylabel(ylabel=f"{macrovar}")
-        for _col in _.columns.tolist():
-            _min: float = _stats[macrovar]["min"]
-            _max: float = _stats[macrovar]["max"]
-            _mu: float = _stats[macrovar]["mean"]
-            _sd: float = _stats[macrovar]["std"]
-            _lambda: float = _stats[macrovar]["lambda"]
-            _[_col] = _[_col].apply(lambda x:\
-                _mu + _sd * x if not pd.isna(x) else math.nan)
-            _[_col] = _[_col].apply(lambda x:\
-                yjtrf.invtrf(y=x, l=_lambda)\
-                    if not pd.isna(x) else math.nan)
-            _[_col] = _[_col].apply(lambda x:\
-                    _min + 10.0*(_max-_min) * x\
-                        if not pd.isna(x) else math.nan)
-            if _stats[macrovar]["log"]:
-                _[_col] = _[_col].apply(lambda x: math.exp(x)-1.0\
-                        if not pd.isna(x) else math.nan)
-            plt.plot(_.index, _[_col], label=f"{_col}")
-        plt.savefig(f"{img_dir}/{macrovar} - Modelled.png")
-        plt.close()
+@dataclass(frozen=True)
+class Transform:
+    """Parameters that map a raw series to its standardised scale and back."""
 
-def quick_arima(s: pd.Series, logger: logging.Logger = None)\
-    -> pd.DataFrame:
-    """ No docstring?! """
+    log: bool
+    lo: float
+    hi: float
+    scale: float
+    lam: float
+    mu: float
+    sd: float
 
-    _s: pd.Series = pd.Series(data=s, name=f"{s.name}")
-    _s.dropna(inplace=True)
-    # https://www.google.com/search?q=Python+autofit+SARIMA+with+pmdarima&sxsrf=AE3TifPuFhFg_a-8uVGgzY3afC-9_6h7Qw%3A1754817334497
-    model = pm.auto_arima(
-        _s,
-        seasonal=True,  # Set to True for SARIMA, False for ARIMA
-        m=12,           # Seasonal period (e.g., 12 for monthly data)
-        start_p=0,      # Starting order for p
-        start_q=0,      # Starting order for q
-        max_p=5,        # Maximum order for p
-        max_q=5,        # Maximum order for q
-        max_P=2,        # Maximum order for P (seasonal AR)
-        max_Q=2,        # Maximum order for Q (seasonal MA)
-        trace=True,     # Show fitting progress
-        suppress_warnings=True, # Suppress warnings
-        error_action='ignore', # Handle errors gracefully
-        stepwise=True   # Use stepwise search for efficiency
+
+@dataclass
+class Scenario:
+    """Result of modelling one macro series, on the original scale.
+
+    `forecast` is indexed by month-end. It holds `fitted` (in-sample one-step
+    values) and `forecast` (future values), plus interval columns named
+    `lo<pct>` and `hi<pct>`, e.g. `lo0.5` and `hi99.5`.
+    """
+
+    name: str
+    actual: pd.Series
+    transform: Transform
+    order: tuple
+    seasonal_order: tuple
+    forecast: pd.DataFrame
+
+
+def import_file(csv_file: str | os.PathLike) -> pd.DataFrame:
+    """Read a FRED csv into a month-end indexed frame with one column.
+
+    The file has an `observation_date` column and one value column. Each
+    observation is assigned to the end of its month. Observations that land in
+    the same month are combined by median (this matters for daily and quarterly
+    series). Non-numeric entries, such as FRED's '.', become NaN.
+
+    Parameters
+    ----------
+    csv_file : str | os.PathLike
+        Path to the csv. The column name is taken from the file name stem.
+
+    Returns
+    -------
+    pd.DataFrame
+        Index `DATEX` (month-end dates), one column named after the series.
+    """
+    path = Path(csv_file)
+    name = path.stem.upper()
+    raw = pd.read_csv(path)
+    value_col = raw.columns[1]
+    month_end = pd.to_datetime(raw["observation_date"]) + pd.offsets.MonthEnd(0)
+    values = pd.to_numeric(raw[value_col], errors="coerce")
+    frame = pd.DataFrame(
+        {name: values.to_numpy()},
+        index=pd.DatetimeIndex(month_end, name="DATEX"),
     )
-    if logger is not None:
-        logger.info(model.summary())
-    _steps: int = 72
-    tdf: datetime.datetime = _s.index[0] + pd.offsets.MonthEnd(0)
-    t_n: datetime.datetime = _s.dropna().index[-1]\
-        + pd.offsets.MonthEnd(0)
-    _p: list[float] = [0.01, 0.05, 0.10, 0.20, 0.25, 0.45]
-    fitted: pd.Series =\
-        pd.Series(data=model.predict_in_sample(),name=f"{_s.name}_MEAN")
-    prediction: pd.Series =\
-        pd.Series(data=model.predict(n_periods=_steps-1),
-                    name=f"{_s.name}_MEAN")
-    prediction = pd.concat([fitted, prediction], axis=0,
-                            ignore_index=True)
-    prediction.index =\
-        pd.date_range(start=tdf,periods=prediction.shape[0],freq="ME")
-    for p in _p:
-        _, conf_int =\
-            model.predict(n_periods=_steps, return_conf_int=True,alpha=p)
-        ci: pd.DataFrame =\
-            pd.DataFrame(data=conf_int,
-                         index=pd.date_range(start=t_n, periods=_steps,
-                            freq="ME").tolist(),
-                         columns=[f"{_s.name}_{int(100*p):>01}",
-                                  f"{_s.name}_{int(100*(1.0-p)):>01}"])
-        prediction: pd.DataFrame =\
-            pd.merge(left=prediction, right=ci, how="left",
-                     left_index=True, right_index=True, validate="1:1",
-                     sort=True)
-    prediction = pd.merge(left=prediction, right=_s, how="left",
-                          left_index=True, right_index=True,
-                          sort=True, validate="1:1")
-    return prediction
+    return frame.groupby(level=0)[name].median().to_frame().sort_index()
 
-def import_file(csv_file: str, logger: logging.Logger = None)\
-    -> pd.DataFrame:
-    """ No docstring?! """
-    _name: str = csv_file.strip().split(".", maxsplit=1)[0].upper()
-    locals()[_name]: pd.DataFrame = pd.read_csv(csv_file)
-    locals()[_name]['DATEX'] = locals()[_name]['observation_date']\
-                                    .apply(lambda x: pd.offsets.MonthEnd(0)+\
-                                    datetime.datetime\
-                                        .strptime(x, "%Y-%m-%d"))
-    locals()[_name].drop(columns=["observation_date"], inplace=True)
-    locals()[_name] = locals()[_name]\
-        .groupby(by=["DATEX"], as_index=True).median().reset_index()
-    locals()[_name].set_index(keys="DATEX", inplace=True)
-    if logger is not None:
-        logger.info(f"\n{_name}\n{locals()[_name].describe()}\n")
-    return locals()[_name]
+
+def build_panel(frames: Mapping[str, pd.DataFrame], start: pd.Timestamp,
+                end: pd.Timestamp) -> pd.DataFrame:
+    """Join series onto one month-end grid from `start` to `end` (inclusive)."""
+    grid = pd.date_range(start=start, end=end, freq="ME", name="DATEX")
+    panel = pd.DataFrame(index=grid)
+    for frame in frames.values():
+        panel = panel.join(frame, how="left", validate="1:1")
+    return panel
+
+
+def to_standard(s: pd.Series, scale: float = 0.1) -> tuple[pd.Series, Transform]:
+    """Map a raw monthly series to the standardised scale used for modelling.
+
+    Returns the standardised series and the Transform needed to invert it.
+    """
+    s = s.astype(float).interpolate(method="linear", limit_area="inside")
+    log = bool(s.min() > 0.0)
+    z = np.log1p(s) if log else s
+    lo, hi = float(z.min()), float(z.max())
+    if not hi > lo:
+        raise ValueError(f"{s.name}: series is constant, cannot scale it.")
+    z = scale * (z - lo) / (hi - lo)
+    lam = yjtrf.soek(z)
+    z = yjtrf.trf(z, lam)
+    mu, sd = float(z.mean()), float(z.std())
+    z = (z - mu) / sd
+    return z, Transform(log=log, lo=lo, hi=hi, scale=scale, lam=lam, mu=mu, sd=sd)
+
+
+def from_standard(z, t: Transform) -> np.ndarray:
+    """Invert `to_standard` for values on the standardised scale."""
+    y = t.mu + t.sd * np.asarray(z, dtype=float)
+    x = t.lo + (t.hi - t.lo) / t.scale * yjtrf.invtrf(y, t.lam)
+    return np.expm1(x) if t.log else x
+
+
+def sarima_forecast(z: pd.Series, horizon: int = 72,
+                    alphas: Sequence[float] = DEFAULT_ALPHAS,
+                    trace: bool = False) -> tuple[pd.DataFrame, pm.arima.ARIMA]:
+    """Fit auto_arima on a standardised series and forecast `horizon` months.
+
+    Returns a frame on the standardised scale (see `Scenario.forecast`) and the
+    fitted model. Forecast months start the month after the last observation.
+    """
+    obs = z.dropna()
+    if obs.size < 2 * SEASONAL_PERIOD:
+        raise ValueError(f"{z.name}: need at least {2 * SEASONAL_PERIOD} "
+                         f"observations, got {obs.size}.")
+    model = pm.auto_arima(
+        obs.to_numpy(),
+        seasonal=True,
+        m=SEASONAL_PERIOD,
+        start_p=0,
+        start_q=0,
+        max_p=5,
+        max_q=5,
+        max_P=2,
+        max_Q=2,
+        trace=trace,
+        suppress_warnings=True,
+        error_action="ignore",
+        stepwise=True,
+    )
+    fitted = np.asarray(model.predict_in_sample(), dtype=float)
+    # pmdarima returns one value per observation, but the first d + D*m values
+    # are warm-up placeholders, not predictions.
+    warmup = int(model.order[1] + model.seasonal_order[1] * SEASONAL_PERIOD)
+    fitted[:warmup] = np.nan
+    fit_index = obs.index[-fitted.size:]
+    fut_index = pd.date_range(start=obs.index[-1] + pd.offsets.MonthEnd(1),
+                              periods=horizon, freq="ME", name="DATEX")
+
+    mean = np.asarray(model.predict(n_periods=horizon))
+    frame = pd.DataFrame(index=fit_index.append(fut_index))
+    frame["fitted"] = pd.Series(fitted, index=fit_index)
+    frame["forecast"] = pd.Series(mean, index=fut_index)
+    for alpha in alphas:
+        _, conf = model.predict(n_periods=horizon, return_conf_int=True,
+                                alpha=alpha)
+        conf = np.asarray(conf)
+        frame[f"lo{100 * alpha / 2:g}"] = pd.Series(conf[:, 0], index=fut_index)
+        frame[f"hi{100 * (1 - alpha / 2):g}"] = pd.Series(conf[:, 1],
+                                                          index=fut_index)
+    return frame, model
+
+
+def _save_histogram(values: np.ndarray, title: str, xlabel: str,
+                    path: Path, bins: int) -> None:
+    fig, ax = plt.subplots()
+    ax.hist(values, bins=bins, density=True)
+    ax.set_title(title)
+    ax.set_xlabel(xlabel)
+    fig.savefig(path)
+    plt.close(fig)
+
+
+def _save_line(series: pd.Series, title: str, ylabel: str, path: Path) -> None:
+    fig, ax = plt.subplots()
+    ax.plot(series.index, series, label=series.name)
+    ax.set_title(title)
+    ax.set_xlabel("Date")
+    ax.set_ylabel(ylabel)
+    fig.savefig(path)
+    plt.close(fig)
+
+
+def _save_forecast(actual: pd.Series, fc: pd.DataFrame, name: str,
+                   path: Path) -> None:
+    fig, ax = plt.subplots()
+    ax.plot(actual.index, actual, color="black", label=f"{name} actual")
+    ax.plot(fc.index, fc["fitted"], color="tab:gray", linestyle="--",
+            label="fitted")
+    ax.plot(fc.index, fc["forecast"], color="tab:blue", label="forecast")
+    lo_cols = [c for c in fc.columns if c.startswith("lo")]
+    hi_cols = [c for c in fc.columns if c.startswith("hi")]
+    for lo, hi in zip(sorted(lo_cols, key=lambda c: float(c[2:])),
+                      sorted(hi_cols, key=lambda c: -float(c[2:]))):
+        ax.fill_between(fc.index, fc[lo], fc[hi], color="tab:blue",
+                        alpha=0.08, linewidth=0)
+    ax.set_title(f"Forecasts of {name}")
+    ax.set_xlabel("Date")
+    ax.set_ylabel(name)
+    ax.legend(loc="best", fontsize="small")
+    fig.savefig(path)
+    plt.close(fig)
+
+
+def get_scenarios(df: pd.DataFrame, macrovars: Sequence[str],
+                  img_dir: str | os.PathLike, horizon: int = 72,
+                  scale: float = 0.1) -> dict[str, Scenario]:
+    """Model every macro variable and write the diagnostic plots to `img_dir`.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Month-end indexed panel with one column per variable.
+    macrovars : Sequence[str]
+        Column names to model.
+    img_dir : str | os.PathLike
+        Output directory, created if missing.
+    horizon : int
+        Forecast length in months.
+    scale : float
+        Upper end of the min-max scaling before the Yeo-Johnson transform.
+
+    Returns
+    -------
+    dict[str, Scenario]
+        Keyed by variable name.
+    """
+    img = Path(img_dir)
+    img.mkdir(parents=True, exist_ok=True)
+    n_rows = df.shape[0]
+    bins = 1 + int(2.33 * math.log10(n_rows))
+
+    scenarios: dict[str, Scenario] = {}
+    for name in macrovars:
+        raw = df[name].astype(float)
+        actual = raw.interpolate(method="linear", limit_area="inside")
+        actual.name = name
+        z, t = to_standard(raw, scale=scale)
+
+        _save_histogram(actual.dropna().to_numpy(), f"Histogram of {name}",
+                        name, img / f"{name} - Actual.png", bins)
+        _save_line(actual, f"Timeseries of {name}", name,
+                   img / f"{name} - Timeseries.png")
+        _save_histogram(z.dropna().to_numpy(),
+                        f"Histogram of transformed {name}", name,
+                        img / f"{name} - Transformed.png", bins)
+
+        fc_std, model = sarima_forecast(z, horizon=horizon)
+        fc = pd.DataFrame(
+            {col: from_standard(fc_std[col].to_numpy(), t)
+             for col in fc_std.columns},
+            index=fc_std.index,
+        )
+        _save_forecast(actual, fc, name, img / f"{name} - Modelled.png")
+
+        n_nan = int(fc["forecast"].tail(horizon).isna().sum())
+        if n_nan:
+            logger.warning("%s: %d forecast months fall outside the inverse "
+                           "transform domain and are NaN.", name, n_nan)
+        logger.info("%s: log=%s lambda=%.4f order=%s seasonal=%s "
+                    "mu=%.4f sd=%.4f", name, t.log, t.lam, model.order,
+                    model.seasonal_order, t.mu, t.sd)
+        scenarios[name] = Scenario(
+            name=name,
+            actual=actual,
+            transform=t,
+            order=tuple(model.order),
+            seasonal_order=tuple(model.seasonal_order),
+            forecast=fc,
+        )
+    return scenarios
